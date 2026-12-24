@@ -2,24 +2,23 @@ package ticket
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
 )
 
 type seat struct {
-	Name   string `json:"n"`
-	Status Status `json:"s,omitempty"` // empty means available
-	Order  uint64 `json:"o,omitempty"`
+	Name   string
+	Status Status // empty means available
+	Order  uint64
 }
 
 type area struct {
-	Name     string `json:"n"`
-	Capacity int    `json:"c"`
-	Held     int    `json:"h,omitempty"`
-	Paying   int    `json:"p,omitempty"`
-	Sold     int    `json:"s,omitempty"`
+	Name     string
+	Capacity int
+	Held     int
+	Paying   int
+	Sold     int
 }
 
 func (a *area) free() int { return a.Capacity - a.Held - a.Paying - a.Sold }
@@ -38,10 +37,10 @@ func (a *area) count(s Status) *int {
 }
 
 type event struct {
-	Name  string `json:"name"`
-	Price int64  `json:"price"`
-	Seats []seat `json:"seats,omitempty"`
-	Areas []area `json:"areas,omitempty"`
+	Name  string
+	Price int64
+	Seats []seat
+	Areas []area
 
 	seatAt map[string]int
 }
@@ -58,8 +57,9 @@ func (e *event) area(name string) *area {
 // session remembers a buyer's latest request, so that a retry gets the first
 // answer again.
 type session struct {
-	Num   uint64 `json:"n"`
-	Reply Reply  `json:"r"`
+	buyer string
+	Num   uint64
+	Reply Reply
 }
 
 // Office is the state of every event. It is not safe for concurrent use.
@@ -74,7 +74,9 @@ type Office struct {
 	events   []*event
 	eventAt  map[string]*event
 	orders   map[uint64]*Order
-	sessions map[string]session
+	sessions map[string]*session
+
+	sessionList []*session // by first request
 
 	held   []*Order // by deadline, then id
 	paying []*Order // by id
@@ -84,7 +86,7 @@ func New() *Office {
 	return &Office{
 		eventAt:  map[string]*event{},
 		orders:   map[uint64]*Order{},
-		sessions: map[string]session{},
+		sessions: map[string]*session{},
 	}
 }
 
@@ -121,7 +123,11 @@ func (o *Office) Apply(c Command) Reply {
 	if c.Buyer == "" || len(c.Buyer) > maxName || c.Num == 0 {
 		return Reply{Code: Invalid}
 	}
-	if s := o.sessions[c.Buyer]; c.Num == s.Num {
+	s := o.sessions[c.Buyer]
+	if s == nil {
+		s = o.addSession(&session{buyer: c.Buyer})
+	}
+	if c.Num == s.Num {
 		return s.Reply
 	} else if c.Num < s.Num {
 		return Reply{Code: Stale}
@@ -139,8 +145,14 @@ func (o *Office) Apply(c Command) Reply {
 	default:
 		r = Reply{Code: Invalid}
 	}
-	o.sessions[c.Buyer] = session{c.Num, r}
+	s.Num, s.Reply = c.Num, r
 	return r
+}
+
+func (o *Office) addSession(s *session) *session {
+	o.sessions[s.buyer] = s
+	o.sessionList = append(o.sessionList, s)
+	return s
 }
 
 func validName(s string) bool { return s != "" && len(s) <= maxName }
@@ -394,60 +406,6 @@ func (o *Office) Orders() []Order {
 		all = append(all, *o.orders[id])
 	}
 	return all
-}
-
-// saved is the snapshot format. encoding/json writes maps in key order, so
-// equal states give equal bytes.
-type saved struct {
-	Now      int64              `json:"now"`
-	LastID   uint64             `json:"last_id"`
-	Events   []*event           `json:"events"`
-	Orders   map[uint64]*Order  `json:"orders"`
-	Sessions map[string]session `json:"sessions"`
-}
-
-// Snapshot returns the whole state as bytes.
-func (o *Office) Snapshot() []byte {
-	s := saved{o.now, o.lastID, o.events, o.orders, o.sessions}
-	if o.Bugs.ForgetRequests {
-		s.Sessions = nil
-	}
-	b, err := json.Marshal(s)
-	if err != nil {
-		panic(err) // only plain data in there
-	}
-	return b
-}
-
-// Restore replaces the whole state with a snapshot's.
-func (o *Office) Restore(b []byte) error {
-	var s saved
-	if err := json.Unmarshal(b, &s); err != nil {
-		return fmt.Errorf("ticket: bad snapshot: %w", err)
-	}
-	n := New()
-	n.Bugs, n.now, n.lastID = o.Bugs, s.Now, s.LastID
-	for _, e := range s.Events {
-		e.index()
-		n.addEvent(e)
-	}
-	if s.Orders != nil {
-		n.orders = s.Orders
-	}
-	if s.Sessions != nil {
-		n.sessions = s.Sessions
-	}
-	for _, id := range slices.Sorted(maps.Keys(n.orders)) {
-		switch ord := n.orders[id]; ord.Status {
-		case Held:
-			n.held = append(n.held, ord)
-		case Paying:
-			n.paying = append(n.paying, ord)
-		}
-	}
-	slices.SortFunc(n.held, byDeadline)
-	*o = *n
-	return nil
 }
 
 // Check looks for a broken rule: a place with no owner or two, or an area

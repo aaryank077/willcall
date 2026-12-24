@@ -23,6 +23,7 @@ import (
 	"hash/crc32"
 	"io/fs"
 
+	"github.com/aaryank077/willcall/internal/wire"
 	"github.com/aaryank077/willcall/raft"
 )
 
@@ -72,8 +73,8 @@ func Open(fsys FS) (*Store, State, error) {
 		if !ok || n != len(b) {
 			return nil, st, fmt.Errorf("%w: snapshot", ErrCorrupt)
 		}
-		d := raft.NewDecoder(payload)
-		st.Snapshot = raft.Snapshot(d.Entry())
+		d := wire.NewDecoder(payload)
+		st.Snapshot = raft.Snapshot(raft.DecodeEntry(d))
 		if err := d.Finish(); err != nil {
 			return nil, st, fmt.Errorf("%w: snapshot: %v", ErrCorrupt, err)
 		}
@@ -125,7 +126,7 @@ func readLog(b []byte, st *State) (size int, finished bool, err error) {
 			}
 			break
 		}
-		d := raft.NewDecoder(payload)
+		d := wire.NewDecoder(payload)
 		flags := d.Byte()
 		if (flags&hasBase != 0) != (at == 0) {
 			return 0, false, fmt.Errorf("%w: log frame at byte %d is out of place", ErrCorrupt, at)
@@ -136,7 +137,7 @@ func readLog(b []byte, st *State) (size int, finished bool, err error) {
 		if flags&hasState != 0 {
 			st.HardState = raft.HardState{Term: d.Uint(), Vote: int(d.Uint())}
 		}
-		entries := d.Entries()
+		entries := raft.DecodeEntries(d)
 		if err := d.Finish(); err != nil {
 			return 0, false, fmt.Errorf("%w: log frame at byte %d: %v", ErrCorrupt, at, err)
 		}
@@ -206,8 +207,8 @@ func frameAfter(b []byte) bool {
 }
 
 func encodeState(b []byte, hs raft.HardState) []byte {
-	b = binary.AppendUvarint(b, hs.Term)
-	return binary.AppendUvarint(b, uint64(hs.Vote))
+	b = wire.AppendUint(b, hs.Term)
+	return wire.AppendUint(b, uint64(hs.Vote))
 }
 
 // Save makes a changed term or vote (nil if unchanged) and new entries durable.
@@ -241,8 +242,8 @@ func (s *Store) SaveSnapshot(st State) error {
 // rewrite starts a new log that follows st.Snapshot.
 func (s *Store) rewrite(st State) error {
 	p := []byte{hasBase | hasState}
-	p = binary.AppendUvarint(p, st.Snapshot.Index)
-	p = binary.AppendUvarint(p, st.Snapshot.Term)
+	p = wire.AppendUint(p, st.Snapshot.Index)
+	p = wire.AppendUint(p, st.Snapshot.Term)
 	p = encodeState(p, st.HardState)
 	p = raft.AppendEntries(p, st.Entries)
 	f, err := s.replace(walName, appendFrame(nil, p))
