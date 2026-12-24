@@ -21,7 +21,10 @@ func TestKillLeaders(t *testing.T) {
 	if err := Build(dir); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Start(dir, Options{Nodes: 3, ServerArgs: []string{"-hold", "2s", "-snapshot-every", "200"}})
+	c, err := Start(dir, Options{
+		Nodes: 3, ServerArgs: []string{"-hold", "2s", "-snapshot-every", "200"},
+		PaymentArgs: []string{"-min-delay", "200ms", "-max-delay", "600ms"}, // so that the sale outlasts several kills
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,13 +42,13 @@ func TestKillLeaders(t *testing.T) {
 	killing, stopKilling := context.WithCancel(ctx)
 	kills := make(chan int)
 	go func() {
-		n, err := c.KillLeaders(killing, 1500*time.Millisecond, 300*time.Millisecond, func(id int, what string) { t.Logf("node %d %s", id, what) })
+		n, err := c.KillLeaders(killing, time.Second, 300*time.Millisecond, func(id int, what string) { t.Logf("node %d %s", id, what) })
 		if err != nil {
 			t.Error(err)
 		}
 		kills <- n
 	}()
-	sale := rush.Sale{Event: "show", Rows: 8, PerRow: 25, Buyers: 1000, Arrive: 6 * time.Second, Think: 500 * time.Millisecond}
+	sale := rush.Sale{Event: "show", Rows: 8, PerRow: 25, Buyers: 1000, Arrive: 6 * time.Second, Think: time.Second}
 	out, err := sale.Run(ctx, c.Client)
 	stopKilling()
 	n := <-kills
