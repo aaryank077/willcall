@@ -42,7 +42,8 @@ type Options struct {
 // Build compiles the two binaries into dir. It must run inside the module.
 func Build(dir string) error {
 	for _, name := range []string{"server", "payments"} {
-		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, name), "github.com/aaryank077/willcall/cmd/"+name)
+		args := append([]string{"build", "-o", filepath.Join(dir, name)}, buildFlags...)
+		cmd := exec.Command("go", append(args, "github.com/aaryank077/willcall/cmd/"+name)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("building %s: %w\n%s", name, err, out)
 		}

@@ -2,6 +2,9 @@ package cluster
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +26,13 @@ func TestKillLeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Stop()
+	defer func() {
+		for _, log := range logs(t, dir) {
+			if strings.Contains(log, "DATA RACE") || strings.Contains(log, "panic:") {
+				t.Errorf("a server failed:\n%s", log)
+			}
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -53,4 +63,19 @@ func TestKillLeaders(t *testing.T) {
 	if rep.Sold != 200 || rep.SoldTwice != 0 || n < 2 {
 		t.Errorf("want 200 seats sold once each, and at least 2 kills")
 	}
+}
+
+func logs(t *testing.T, dir string) (all []string) {
+	names, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, string(b))
+	}
+	return all
 }

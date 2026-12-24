@@ -34,6 +34,7 @@ type Purchase struct {
 // Outcome is what the crowd saw.
 type Outcome struct {
 	Purchases []Purchase
+	Arrived   int64 // buyers who turned up before it sold out
 	Holds     int64 // holds granted
 	Refused   int64 // holds refused because a seat had gone
 	Declined  int64 // payments declined
@@ -169,6 +170,7 @@ func (s Sale) Run(ctx context.Context, c *Client) (Outcome, error) {
 			if !pause(s.Arrive) {
 				return
 			}
+			atomic.AddInt64(&out.Arrived, 1)
 			b := &Buyer{Client: c, Name: fmt.Sprintf("%s buyer %d", s.Event, i+1)}
 			if err := buy(b); err != nil && ctx.Err() == nil {
 				cancel(err)

@@ -62,7 +62,7 @@ func chaos(args []string) error {
 	every := fs.Duration("every", 2*time.Second, "time between kills")
 	fs.Parse(args)
 	o := cluster.Options{Nodes: *nodes, Conns: 256, ServerArgs: []string{"-hold", "3s", "-snapshot-every", "1000"}}
-	sale := rush.Sale{Event: "show", Rows: 20, PerRow: 25, Buyers: 5000, Arrive: 15 * time.Second, Think: 2 * time.Second}
+	sale := rush.Sale{Event: "show", Rows: 20, PerRow: 25, Buyers: 5000, Arrive: 5 * time.Second, Think: 2 * time.Second}
 	return with(o, func(c *cluster.Cluster) error { return rushAndKill(c, sale, 0, *every, 500*time.Millisecond) })
 }
 
@@ -73,10 +73,10 @@ func demo(args []string) error {
 	fs.Parse(args)
 	o := cluster.Options{
 		Nodes: 3, BasePort: 8001, Conns: 256,
-		ServerArgs:  []string{"-hold", "3s"},
-		PaymentArgs: []string{"-min-delay", "300ms", "-max-delay", "2s"},
+		ServerArgs:  []string{"-hold", "5s"},
+		PaymentArgs: []string{"-min-delay", "1s", "-max-delay", "4s", "-decline", "0.15"},
 	}
-	sale := rush.Sale{Event: "show", Rows: 20, PerRow: 25, Buyers: 5000, Arrive: 90 * time.Second, Think: 3 * time.Second}
+	sale := rush.Sale{Event: "show", Rows: 20, PerRow: 25, Buyers: 5000, Arrive: 10 * time.Second, Think: 3 * time.Second}
 	return with(o, func(c *cluster.Cluster) error {
 		log.Printf("watch at http://%s/?event=show", c.Web[0])
 		err := rushAndKill(c, sale, *wait, 4*time.Second, 1500*time.Millisecond)
@@ -105,8 +105,8 @@ func rushAndKill(c *cluster.Cluster, sale rush.Sale, wait, every, down time.Dura
 	} else if killErr != nil {
 		return killErr
 	}
-	log.Printf("sold out in %v with %d leaders killed: %d holds, %d refused, %d payments declined, %d holds ran out; %d requests retried",
-		out.Took.Round(time.Millisecond), kills, out.Holds, out.Refused, out.Declined, out.Lapsed, c.Client.Retries.Load())
+	log.Printf("sold out in %v with %d leaders killed: %d buyers arrived, %d holds, %d refused, %d payments declined, %d holds ran out before checkout; %d requests retried",
+		out.Took.Round(time.Millisecond), kills, out.Arrived, out.Holds, out.Refused, out.Declined, out.Lapsed, c.Client.Retries.Load())
 	if err := c.WaitLevel(20 * time.Second); err != nil {
 		return err
 	}
