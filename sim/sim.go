@@ -45,6 +45,8 @@ const (
 	LocalClock
 	PartialHold
 	NewPaymentKey
+	NoQuorumCheck
+	NoPreVote
 	NumBugs = iota - 1
 )
 
@@ -59,6 +61,8 @@ func (b Bug) String() string {
 		"expire holds from each node's own clock",
 		"take some of the seats when a multi-seat hold fails",
 		"use a new payment key after failover",
+		"keep leading while hearing from nobody",
+		"start elections without asking first",
 	}[b]
 }
 
@@ -461,23 +465,31 @@ func (w *world) awaitLeader() {
 				lastCut/second, victim.id, deaf, mute, w.describe())
 			return
 		}
-		w.heal(victim, deaf, before)
+		w.heal(victim, before)
 	})
 }
 
 // heal ends the last cut. The node that was cut off has to fall in behind the
 // leader, not unseat it.
-func (w *world) heal(victim *host, deaf bool, before uint64) {
-	if term := victim.node.Raft().Term(); deaf && term > before {
-		w.fail("node %d heard nobody, but went from term %d to %d by itself", victim.id, before, term)
+//
+// One case is allowed: it won its pre-votes just before the cut, so it already
+// had a newer term that the others never heard of. Terms cannot go backwards,
+// so they need one election to catch up with it.
+func (w *world) heal(victim *host, before uint64) {
+	l := w.leader()
+	if l == nil {
+		w.after(20*ms, func() { w.heal(victim, before) })
 		return
 	}
 	w.cut = [6][6]bool{}
-	l := w.leader()
-	term := l.node.Raft().Term()
+	term, own := l.node.Raft().Term(), victim.node.Raft().Term()
+	if own > max(term, before) {
+		w.fail("node %d was cut off, but went from term %d to %d by itself", victim.id, before, own)
+		return
+	}
 	w.trace("last cut heals; node %d leads term %d", l.id, term)
 	w.after(afterHealing, func() {
-		if r := l.node.Raft(); r.Role() != raft.Leader || r.Term() != term {
+		if r := l.node.Raft(); own <= term && (r.Role() != raft.Leader || r.Term() != term) {
 			w.fail("node %d lost the lead of term %d when node %d came back: %s", l.id, term, victim.id, w.describe())
 			return
 		}
@@ -521,6 +533,10 @@ func (h *host) config() node.Config {
 		b.Ticket.PartialHold = true
 	case NewPaymentKey:
 		b.NewKeyOnFailure = true
+	case NoQuorumCheck:
+		b.Raft.NoQuorumCheck = true
+	case NoPreVote:
+		b.Raft.NoPreVote = true
 	}
 	return cfg
 }
@@ -675,9 +691,9 @@ func (h *host) Send(m raft.Message) {
 func describeMessage(m raft.Message) string {
 	s := fmt.Sprintf("%s term %d", m.Type, m.Term)
 	switch m.Type {
-	case raft.VoteReq:
+	case raft.VoteReq, raft.PreVoteReq:
 		return fmt.Sprintf("%s, last %d/%d", s, m.LogIndex, m.LogTerm)
-	case raft.VoteResp:
+	case raft.VoteResp, raft.PreVoteResp:
 		return fmt.Sprintf("%s, granted %v", s, m.OK)
 	case raft.AppendReq:
 		return fmt.Sprintf("%s, %d entries after %d/%d, commit %d, round %d", s, len(m.Entries), m.LogIndex, m.LogTerm, m.Commit, m.Seq)

@@ -75,7 +75,7 @@ func DecodeMessage(b []byte) (Message, error) {
 	if err := d.Finish(); err != nil {
 		return Message{}, err
 	}
-	if m.Type < VoteReq || m.Type > SnapResp || (m.Type == SnapReq) != (m.Snapshot != nil) {
+	if m.Type < VoteReq || m.Type > PreVoteResp || (m.Type == SnapReq) != (m.Snapshot != nil) {
 		return Message{}, wire.ErrMalformed
 	}
 	return m, nil

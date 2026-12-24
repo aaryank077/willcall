@@ -1,6 +1,7 @@
 // Package raft is the Raft consensus algorithm as a plain state machine.
 //
-// It follows Figure 2 of the extended Raft paper (Ongaro and Ousterhout). There
+// It follows Figure 2 of the extended Raft paper (Ongaro and Ousterhout), with
+// pre-vote and check quorum from Ongaro's dissertation. There
 // is no clock, network, disk or goroutine in here: the caller feeds in messages
 // and clock ticks, then calls Ready to learn what to save, send and apply. The
 // same code therefore runs in the simulator and on real machines.
@@ -10,13 +11,14 @@ package raft
 type Role uint8
 
 const (
-	Follower Role = iota
+	Follower     Role = iota
+	PreCandidate      // asking whether it could win, before it disturbs anyone
 	Candidate
 	Leader
 )
 
 func (r Role) String() string {
-	return [...]string{"follower", "candidate", "leader"}[r]
+	return [...]string{"follower", "pre-candidate", "candidate", "leader"}[r]
 }
 
 // Entry is one slot of the replicated log. Empty Data marks the blank entry a
@@ -40,7 +42,8 @@ type Snapshot struct {
 	Data  []byte
 }
 
-// MsgType names the RPCs of Figure 2 and Figure 13.
+// MsgType names the RPCs of Figure 2 and Figure 13, and the pre-vote of section
+// 9.6 of Ongaro's dissertation.
 type MsgType uint8
 
 const (
@@ -50,6 +53,8 @@ const (
 	AppendResp
 	SnapReq
 	SnapResp
+	PreVoteReq
+	PreVoteResp
 )
 
 func (t MsgType) String() string {
@@ -66,6 +71,10 @@ func (t MsgType) String() string {
 		return "SnapReq"
 	case SnapResp:
 		return "SnapResp"
+	case PreVoteReq:
+		return "PreVoteReq"
+	case PreVoteResp:
+		return "PreVoteResp"
 	}
 	return "Unknown"
 }
@@ -77,7 +86,7 @@ type Message struct {
 	To   int
 	Term uint64
 
-	// VoteReq: the candidate's last entry. AppendReq: the entry just before
+	// VoteReq and PreVoteReq: the candidate's last entry. AppendReq: the entry just before
 	// Entries. AppendResp: echoes the request's LogIndex, so the leader can
 	// ignore rejections of requests it has since moved past.
 	LogIndex uint64
@@ -88,6 +97,7 @@ type Message struct {
 
 	// Seq numbers a leader's rounds of messages, and replies echo it. A read is
 	// safe once a majority has echoed a round that began after the read did.
+	// Pre-votes number their attempts with it in the same way.
 	Seq uint64
 
 	OK    bool   // vote granted, or entries accepted
@@ -125,4 +135,6 @@ type Bugs struct {
 	CommitOldTerm    bool // count copies of entries from older terms
 	TruncateOnAppend bool // a late duplicate erases newer entries
 	UnconfirmedReads bool // answer reads without asking a majority
+	NoQuorumCheck    bool // keep leading while hearing from nobody
+	NoPreVote        bool // start elections without asking first
 }

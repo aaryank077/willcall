@@ -37,7 +37,8 @@ type peer struct {
 	ackSeq   uint64 // latest round it has answered
 	inflight uint64 // round that carried entries not yet answered, or 0
 	snapWait int    // heartbeats left before the snapshot is sent again
-	voted    bool
+	voted    bool   // for the current vote or pre-vote
+	heard    bool   // has answered since the last quorum check
 }
 
 type read struct {
@@ -62,6 +63,9 @@ type Raft struct {
 
 	elapsed int
 	timeout int
+	silence int    // ticks since a leader was heard from
+	check   int    // leader: ticks since the last quorum check
+	attempt uint64 // numbers this node's pre-votes
 	seq     uint64
 	round   bool // owe every peer a message
 	reads   []read
@@ -138,7 +142,14 @@ func (r *Raft) send(m Message) {
 // Tick advances the node's clock by one tick.
 func (r *Raft) Tick() {
 	r.elapsed++
+	r.silence++
 	if r.role == Leader {
+		if r.check++; r.check >= r.cfg.ElectionMax {
+			r.checkQuorum()
+			if r.role != Leader {
+				return
+			}
+		}
 		if r.elapsed >= r.cfg.Heartbeat {
 			r.elapsed = 0
 			r.round = true
@@ -152,7 +163,48 @@ func (r *Raft) Tick() {
 		return
 	}
 	if r.elapsed >= r.timeout {
+		r.preCampaign()
+	}
+}
+
+// checkQuorum makes a leader step down if it has not heard from a majority for
+// a whole election timeout. A leader that can send but not receive would
+// otherwise hold on to its followers for good and never commit anything.
+func (r *Raft) checkQuorum() {
+	r.check = 0
+	heard := 1
+	for _, p := range r.peers {
+		if p.heard {
+			heard++
+		}
+		p.heard = false
+	}
+	if heard < r.majority() && !r.cfg.Bugs.NoQuorumCheck {
+		r.follow(r.term, 0)
+	}
+}
+
+// preCampaign asks the others whether they would vote for this node. Only if a
+// majority would does it start a new term, so a node that has been cut off
+// cannot run up its term and unseat the leader when it returns.
+func (r *Raft) preCampaign() {
+	if r.cfg.Bugs.NoPreVote {
 		r.campaign()
+		return
+	}
+	r.role = PreCandidate
+	r.leader = 0
+	r.attempt++
+	r.resetTimer()
+	r.requestVotes(PreVoteReq)
+	r.countVotes()
+}
+
+func (r *Raft) requestVotes(t MsgType) {
+	last := r.LastIndex()
+	for _, p := range r.peers {
+		p.voted = false
+		r.send(Message{Type: t, To: p.id, Seq: r.attempt, LogIndex: last, LogTerm: r.termAt(last)})
 	}
 }
 
@@ -162,11 +214,7 @@ func (r *Raft) campaign() {
 	r.vote = r.cfg.ID
 	r.leader = 0
 	r.resetTimer()
-	last := r.LastIndex()
-	for _, p := range r.peers {
-		p.voted = false
-		r.send(Message{Type: VoteReq, To: p.id, LogIndex: last, LogTerm: r.termAt(last)})
-	}
+	r.requestVotes(VoteReq)
 	r.countVotes()
 }
 
@@ -180,7 +228,12 @@ func (r *Raft) countVotes() {
 	if votes < r.majority() {
 		return
 	}
+	if r.role == PreCandidate {
+		r.campaign()
+		return
+	}
 	r.role = Leader
+	r.check = 0
 	r.leader = r.cfg.ID
 	r.elapsed = 0
 	r.seq = 0
@@ -256,6 +309,8 @@ func (r *Raft) Step(m Message) {
 		switch m.Type {
 		case VoteReq:
 			r.send(Message{Type: VoteResp, To: m.From})
+		case PreVoteReq:
+			r.send(Message{Type: PreVoteResp, To: m.From, Seq: m.Seq})
 		case AppendReq, SnapReq:
 			r.send(Message{Type: AppendResp, To: m.From})
 		}
@@ -269,13 +324,18 @@ func (r *Raft) Step(m Message) {
 			p.voted = true
 			r.countVotes()
 		}
+	case PreVoteReq:
+		r.onPreVoteReq(m)
+	case PreVoteResp:
+		if p := r.peer(m.From); r.role == PreCandidate && m.OK && m.Seq == r.attempt && p != nil {
+			p.voted = true
+			r.countVotes()
+		}
 	case AppendReq:
-		r.follow(m.Term, m.From)
-		r.resetTimer()
+		r.hearLeader(m)
 		r.onAppend(m)
 	case SnapReq:
-		r.follow(m.Term, m.From)
-		r.resetTimer()
+		r.hearLeader(m)
 		r.onSnapshot(m)
 	case AppendResp, SnapResp:
 		if r.role == Leader {
@@ -293,12 +353,31 @@ func (r *Raft) peer(id int) *peer {
 	return nil
 }
 
-func (r *Raft) onVoteReq(m Message) {
+func (r *Raft) hearLeader(m Message) {
+	r.follow(m.Term, m.From)
+	r.resetTimer()
+	r.silence = 0
+}
+
+// upToDate reports whether a candidate's log is at least as good as ours.
+func (r *Raft) upToDate(m Message) bool {
 	last := r.LastIndex()
 	lastTerm := r.termAt(last)
-	upToDate := m.LogTerm > lastTerm || m.LogTerm == lastTerm && m.LogIndex >= last
-	grant := upToDate && (r.vote == 0 || r.vote == m.From)
+	return m.LogTerm > lastTerm || m.LogTerm == lastTerm && m.LogIndex >= last
+}
+
+// onPreVoteReq says whether this node would vote for the sender in the next
+// term. It promises nothing, so there is nothing to save. A node that has a
+// working leader says no.
+func (r *Raft) onPreVoteReq(m Message) {
+	leaderless := r.role != Leader && (r.leader == 0 || r.silence >= r.cfg.ElectionMin)
+	r.send(Message{Type: PreVoteResp, To: m.From, Seq: m.Seq, OK: leaderless && r.upToDate(m)})
+}
+
+func (r *Raft) onVoteReq(m Message) {
+	grant := r.upToDate(m) && (r.vote == 0 || r.vote == m.From)
 	if grant {
+		r.follow(m.Term, 0) // stop asking for ourselves
 		r.vote = m.From
 		r.resetTimer()
 	}
@@ -383,6 +462,7 @@ func (r *Raft) onAppendResp(m Message) {
 	if p == nil {
 		return
 	}
+	p.heard = true
 	p.ackSeq = max(p.ackSeq, m.Seq)
 	if m.OK {
 		if m.Match > p.match {

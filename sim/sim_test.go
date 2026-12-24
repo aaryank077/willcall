@@ -18,7 +18,7 @@ var (
 	seeds    = flag.Int("seeds", 1000, "how many seeds TestSeeds runs")
 	from     = flag.Uint64("from", 1, "first seed")
 	replay   = flag.Uint64("replay", 0, "replay this one seed in TestReplay, printing every event")
-	bugFlag  = flag.Int("bug", 0, "planted bug for TestReplay, 1-8")
+	bugFlag  = flag.Int("bug", 0, "planted bug for TestReplay, 1-10")
 	bugSeeds = flag.Int("bugseeds", 20000, "most seeds TestPlantedBugs tries per bug")
 )
 

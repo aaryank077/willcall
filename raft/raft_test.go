@@ -3,6 +3,7 @@ package raft
 import (
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -27,11 +28,16 @@ func terms(r *Raft) (ts []uint64) {
 	return ts
 }
 
-// elect makes r a candidate and hands it the votes it needs.
+// elect makes r a candidate and hands it the pre-votes and votes it needs.
 func elect(t *testing.T, r *Raft, voters ...int) {
 	t.Helper()
 	for r.Role() == Follower {
 		r.Tick()
+	}
+	for _, m := range r.Ready().Messages {
+		if m.Type == PreVoteReq && slices.Contains(voters, m.To) {
+			r.Step(Message{Type: PreVoteResp, From: m.To, Term: m.Term, Seq: m.Seq, OK: true})
+		}
 	}
 	for _, v := range voters {
 		r.Step(Message{Type: VoteResp, From: v, Term: r.Term(), OK: true})
@@ -88,11 +94,10 @@ func TestCatchUp(t *testing.T) {
 	for i, log := range followers {
 		l := newNode(1, HardState{Term: 7}, entries(leaderLog...), Bugs{})
 		f := newNode(2, HardState{Term: 7}, entries(log...), Bugs{})
-		for l.Role() == Follower {
+		elect(t, l, 3, 4)
+		for range 3 { // its first messages were lost; the heartbeat repeats them
 			l.Tick()
 		}
-		l.Step(Message{Type: VoteResp, From: 3, Term: 8, OK: true})
-		l.Step(Message{Type: VoteResp, From: 4, Term: 8, OK: true})
 		rejected := 0
 		for range 20 {
 			for _, m := range l.Ready().Messages {
@@ -139,6 +144,57 @@ func TestReadNeedsMajority(t *testing.T) {
 	r.Step(resp)
 	if out := r.Ready(); !reflect.DeepEqual(out.Reads, []uint64{7}) {
 		t.Fatalf("reads %v, want [7]", out.Reads)
+	}
+}
+
+// A leader that can send but not receive has to let go of its followers.
+func TestLeaderStepsDownWithoutMajority(t *testing.T) {
+	for _, answering := range [][]int{nil, {2}, {2, 3}} {
+		r := newNode(1, HardState{}, nil, Bugs{})
+		elect(t, r, 2, 3)
+		for range 100 {
+			r.Tick()
+			for _, m := range r.Ready().Messages {
+				if m.Type == AppendReq && slices.Contains(answering, m.To) {
+					r.Step(Message{Type: AppendResp, From: m.To, Term: m.Term, Seq: m.Seq, OK: true})
+				}
+			}
+		}
+		if leads := r.Role() == Leader; leads != (len(answering) == 2) {
+			t.Errorf("node is %v while %d of the 4 others answer", r.Role(), len(answering))
+		}
+	}
+}
+
+func TestPreVote(t *testing.T) {
+	// Asking changes nothing, however long nobody answers.
+	r := newNode(1, HardState{Term: 5, Vote: 2}, entries(1, 5), Bugs{})
+	for range 1000 {
+		r.Tick()
+		if out := r.Ready(); out.HardState != nil {
+			t.Fatalf("a node cut off from the rest saved %+v", *out.HardState)
+		}
+	}
+
+	ask := func(voter *Raft, last, lastTerm uint64) bool {
+		voter.Ready()
+		voter.Step(Message{Type: PreVoteReq, From: 3, Term: 5, Seq: 9, LogIndex: last, LogTerm: lastTerm})
+		out := voter.Ready()
+		if out.HardState != nil || len(out.Messages) != 1 || out.Messages[0].Seq != 9 {
+			t.Fatalf("a pre-vote gave %+v", out)
+		}
+		return out.Messages[0].OK
+	}
+	voter := newNode(2, HardState{Term: 5}, entries(1, 5), Bugs{})
+	if !ask(voter, 2, 5) {
+		t.Error("refused a good candidate while there is no leader")
+	}
+	if ask(voter, 9, 4) {
+		t.Error("accepted a candidate with an older log")
+	}
+	voter.Step(Message{Type: AppendReq, From: 1, Term: 5, LogIndex: 2, LogTerm: 5})
+	if ask(voter, 2, 5) {
+		t.Error("accepted a candidate while the leader is alive")
 	}
 }
 
