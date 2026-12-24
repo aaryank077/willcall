@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>willcall</title>
+<style>
+  :root { --bg:#f7f6f3; --ink:#22211f; --dim:#6d6a64; --card:#fff; --line:#dedbd4;
+          --available:#dcd9d1; --held:#e8b13c; --paying:#4a86d8; --sold:#2f7d5b; --bad:#c0432f }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#191918; --ink:#eceae5; --dim:#a09d96; --card:#242422; --line:#3b3a37;
+            --available:#43413d; --held:#e0ab3b; --paying:#5b95e4; --sold:#43a57b; --bad:#e2674f } }
+  body { margin:0; padding:24px; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui,sans-serif }
+  main { max-width:860px; margin:auto }
+  header { display:flex; justify-content:space-between; align-items:baseline }
+  h1 { font-size:22px; margin:0 } #clock { color:var(--dim); font-variant-numeric:tabular-nums }
+  .row { display:flex; gap:12px; margin:16px 0; flex-wrap:wrap }
+  .card { flex:1; min-width:120px; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px }
+  .card b { display:block; font-size:24px; font-variant-numeric:tabular-nums }
+  .card small { color:var(--dim) }
+  .node.leader { border-color:var(--sold); box-shadow:inset 0 0 0 1px var(--sold) }
+  .node.down { border-color:var(--bad); color:var(--bad) } .node.down small { color:var(--bad) }
+  .key { display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:6px }
+  #stage { text-align:center; color:var(--dim); border:1px solid var(--line); border-radius:6px 6px 40px 40px; padding:6px; margin-bottom:12px }
+  #seats { display:grid; gap:5px; justify-content:center }
+  #seats i { height:20px; border-radius:4px; background:var(--available); transition:background .25s }
+  #seats i.held { background:var(--held) } #seats i.paying { background:var(--paying) } #seats i.sold { background:var(--sold) }
+  #note { min-height:1.4em; color:var(--dim) }
+</style>
+<main>
+  <header><h1 id="title">willcall</h1><span id="clock"></span></header>
+  <div class="row" id="nodes"></div>
+  <div class="row" id="counts"></div>
+  <div id="stage">stage</div>
+  <div id="seats"></div>
+  <p id="areas"></p>
+  <p id="note"></p>
+</main>
+<script>
+const event = new URLSearchParams(location.search).get("event") || "show";
+const $ = id => document.getElementById(id);
+let web = {0: location.host}, leader = null;
+
+async function get(host, path) {
+  const r = await fetch(`http://${host}${path}`, {signal: AbortSignal.timeout(800)});
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+function el(tag, cls, ...children) {
+  const e = document.createElement(tag);
+  e.className = cls || "";
+  e.append(...children);
+  return e;
+}
+
+async function pollNodes() {
+  const ids = Object.keys(web);
+  const all = await Promise.all(ids.map(id => get(web[id], "/status").catch(() => null)));
+  const up = all.filter(Boolean);
+  if (up.length) web = up[0].web;
+  const top = up.filter(s => s.role === "leader").sort((a, b) => b.term - a.term)[0];
+  leader = top ? top.id : null;
+  if (ids[0] !== "0") $("nodes").replaceChildren(...ids.map((id, i) => {
+    const s = all[i], leads = s && s.id === leader;
+    return el("div", "card node" + (s ? leads ? " leader" : "" : " down"),
+      el("b", "", `node ${id}`), el("small", "", s ? `${leads ? "leader" : s.role === "leader" ? "old leader" : s.role} · term ${s.term} · entry ${s.applied}` : "down"));
+  }));
+}
+
+function draw(m) {
+  const count = {available: 0, held: 0, paying: 0, sold: 0};
+  for (const s of m.seats) count[s.status]++;
+  for (const a of m.areas) for (const k in count) count[k] += a[k];
+  $("title").textContent = m.event;
+  $("counts").replaceChildren(...Object.keys(count).map(k => {
+    const key = el("span", "key");
+    key.style.background = `var(--${k})`;
+    return el("div", "card", el("b", "", count[k]), el("small", "", key, k));
+  }));
+  const grid = $("seats");
+  if (grid.children.length !== m.seats.length) {
+    const row = m.seats.filter(s => s.name.replace(/\d+$/, "") === m.seats[0].name.replace(/\d+$/, "")).length;
+    grid.style.gridTemplateColumns = `repeat(${row}, minmax(6px, 26px))`;
+    grid.replaceChildren(...m.seats.map(s => { const i = el("i"); i.title = s.name; return i; }));
+  }
+  m.seats.forEach((s, i) => { grid.children[i].className = s.status; });
+  $("areas").textContent = m.areas.map(a => `${a.name}: ${a.sold} of ${a.capacity} sold`).join(" · ");
+  const total = Object.values(count).reduce((a, b) => a + b, 0);
+  $("note").textContent = count.sold === total ? "Sold out." : "";
+}
+
+async function pollSeats() {
+  try {
+    if (leader === null) throw new Error("no leader");
+    draw(await get(web[leader], `/events/${encodeURIComponent(event)}`));
+  } catch (e) {
+    $("note").textContent = e.message === "404" ? `No event called ${event} yet.` : "Waiting for a leader…";
+  }
+}
+
+function every(ms, fn) { const go = () => fn().finally(() => setTimeout(go, ms)); go(); }
+every(150, pollNodes);
+every(200, pollSeats);
+const start = Date.now();
+setInterval(() => { $("clock").textContent = ((Date.now() - start) / 1000).toFixed(1) + " s"; }, 100);
+</script>
+</html>
