@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 
 	"github.com/aaryank077/willcall/node"
 	"github.com/aaryank077/willcall/raft"
@@ -403,7 +404,85 @@ func (w *world) calmDown() {
 	for _, h := range w.hosts {
 		h.disk.crashIn = 0
 	}
-	w.watchSettle()
+	w.awaitLeader()
+}
+
+// The last fault is a lasting one. Every node is up and no message is lost, but
+// one node cannot hear, or cannot be heard, or both. The others are a majority
+// that can talk freely, so the office has to stay open. Checking for progress
+// only once everything has healed would miss a leader that keeps its followers
+// loyal while it hears none of their replies.
+
+const (
+	lastCut      = 4 * second // within this a write must finish
+	afterHealing = 1 * second // for this long the leader must keep its place
+)
+
+func (w *world) awaitLeader() {
+	l := w.leader()
+	if l == nil || !l.node.Raft().Settled() || slices.ContainsFunc(w.hosts, func(h *host) bool { return h.node == nil }) {
+		w.after(20*ms, w.awaitLeader)
+		return
+	}
+	w.res.Stats.Partitions++ // so that an earlier cut's timer leaves this one alone
+	victim := l
+	if w.chance(0.3) {
+		victim = w.hosts[w.rng.IntN(len(w.hosts))]
+	}
+	deaf, mute := true, true
+	switch w.rng.IntN(3) {
+	case 0:
+		mute = false
+	case 1:
+		deaf = false
+	}
+	for _, h := range w.hosts {
+		if h != victim {
+			w.cut[h.id][victim.id] = deaf
+			w.cut[victim.id][h.id] = mute
+		}
+	}
+	w.trace("last cut: node %d (leader: %v), deaf %v, mute %v", victim.id, victim == l, deaf, mute)
+
+	// Anything it had already received is dealt with by then.
+	var before uint64
+	w.after(second, func() { before = victim.node.Raft().Term() })
+
+	// A hold for an event that does not exist goes through the log like any
+	// other, and changes nothing.
+	probe := &buyer{w: w, name: "probe", num: 1}
+	finished := false
+	probe.write(ticket.Command{Op: ticket.OpHold, Event: "nowhere", Seats: []string{"A1"}},
+		func(node.Result) { finished = true }, nil)
+
+	w.after(lastCut, func() {
+		if !finished {
+			w.fail("no write finished in %d s while node %d was cut off (deaf %v, mute %v): %s",
+				lastCut/second, victim.id, deaf, mute, w.describe())
+			return
+		}
+		w.heal(victim, deaf, before)
+	})
+}
+
+// heal ends the last cut. The node that was cut off has to fall in behind the
+// leader, not unseat it.
+func (w *world) heal(victim *host, deaf bool, before uint64) {
+	if term := victim.node.Raft().Term(); deaf && term > before {
+		w.fail("node %d heard nobody, but went from term %d to %d by itself", victim.id, before, term)
+		return
+	}
+	w.cut = [6][6]bool{}
+	l := w.leader()
+	term := l.node.Raft().Term()
+	w.trace("last cut heals; node %d leads term %d", l.id, term)
+	w.after(afterHealing, func() {
+		if r := l.node.Raft(); r.Role() != raft.Leader || r.Term() != term {
+			w.fail("node %d lost the lead of term %d when node %d came back: %s", l.id, term, victim.id, w.describe())
+			return
+		}
+		w.watchSettle()
+	})
 }
 
 // Hosts.
